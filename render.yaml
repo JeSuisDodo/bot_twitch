@@ -25,6 +25,11 @@ services:
       # Chaîne de connexion Neon (postgresql://...). Obligatoire sur Render : le disque est effacé à chaque redémarrage.
       - key: DATABASE_URL
         sync: false
+      # Clé API YouTube Data v3 pour les demandes de musique (optionnelle).
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: YOUTUBE_REGION
+        value: FR
       - key: BOT_PREFIX
         value: "!"
       - key: LOG_LEVEL

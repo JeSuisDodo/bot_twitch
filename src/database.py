@@ -52,6 +52,29 @@ SCHEMA = (
         updated_at     TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS music_settings (
+        broadcaster_id TEXT PRIMARY KEY REFERENCES channels(broadcaster_id) ON DELETE CASCADE,
+        config_json    TEXT NOT NULL,
+        updated_at     TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS music_queue (
+        id              TEXT PRIMARY KEY,
+        broadcaster_id  TEXT NOT NULL REFERENCES channels(broadcaster_id) ON DELETE CASCADE,
+        position        BIGINT NOT NULL,
+        video_id        TEXT NOT NULL,
+        title           TEXT NOT NULL,
+        channel_title   TEXT NOT NULL,
+        duration        INTEGER NOT NULL,
+        requested_by    TEXT NOT NULL,
+        requested_by_id TEXT NOT NULL,
+        status          TEXT NOT NULL,
+        created_at      TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS music_queue_channel ON music_queue (broadcaster_id, position)",
 )
 
 
@@ -342,7 +365,8 @@ class Database:
 
     async def delete_channel(self, broadcaster_id: str) -> None:
         """Supprime une chaîne et sa configuration (droit à l'effacement)."""
-        await self._execute("DELETE FROM automod_settings WHERE broadcaster_id = ?", broadcaster_id)
+        for table in ("music_queue", "music_settings", "automod_settings"):
+            await self._execute(f"DELETE FROM {table} WHERE broadcaster_id = ?", broadcaster_id)
         await self._execute("DELETE FROM channels WHERE broadcaster_id = ?", broadcaster_id)
 
     # ------------------------------------------------------------------ #
@@ -368,3 +392,51 @@ class Database:
 
     async def delete_automod_config(self, broadcaster_id: str) -> None:
         await self._execute("DELETE FROM automod_settings WHERE broadcaster_id = ?", broadcaster_id)
+
+    # ------------------------------------------------------------------ #
+    # Demandes de musique : réglages et file d'attente par chaîne
+    # ------------------------------------------------------------------ #
+    async def get_music_config(self, broadcaster_id: str) -> dict[str, Any] | None:
+        row = await self._fetchone(
+            "SELECT config_json FROM music_settings WHERE broadcaster_id = ?", broadcaster_id
+        )
+        return json.loads(row["config_json"]) if row else None
+
+    async def save_music_config(self, broadcaster_id: str, config: dict[str, Any]) -> None:
+        await self._execute(
+            """
+            INSERT INTO music_settings (broadcaster_id, config_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (broadcaster_id) DO UPDATE SET
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at
+            """,
+            broadcaster_id, json.dumps(config, ensure_ascii=False), _now(),
+        )
+
+    async def list_music_queue(self, broadcaster_id: str) -> list[dict[str, Any]]:
+        rows = await self._fetch(
+            "SELECT * FROM music_queue WHERE broadcaster_id = ? ORDER BY position", broadcaster_id
+        )
+        return [dict(row) for row in rows]
+
+    async def add_music_item(self, item: dict[str, Any]) -> None:
+        await self._execute(
+            """
+            INSERT INTO music_queue (id, broadcaster_id, position, video_id, title, channel_title, duration,
+                                     requested_by, requested_by_id, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            item["id"], item["broadcaster_id"], item["position"], item["video_id"], item["title"],
+            item["channel_title"], item["duration"], item["requested_by"], item["requested_by_id"],
+            item["status"], _now(),
+        )
+
+    async def set_music_item_status(self, item_id: str, status: str) -> None:
+        await self._execute("UPDATE music_queue SET status = ? WHERE id = ?", status, item_id)
+
+    async def delete_music_item(self, item_id: str) -> None:
+        await self._execute("DELETE FROM music_queue WHERE id = ?", item_id)
+
+    async def clear_music_queue(self, broadcaster_id: str) -> None:
+        await self._execute("DELETE FROM music_queue WHERE broadcaster_id = ?", broadcaster_id)

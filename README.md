@@ -114,6 +114,53 @@ avec `!automod`, une copie lui est propre et elle est enregistrée en base.
 | `escalation.offense_ttl` | Durée de vie d'une infraction (s) |
 | `*.warning_message` | Message d'avertissement. `{user}` est remplacé par le pseudo. |
 
+## Demandes de musique (points de chaîne + lecteur OBS)
+
+Un spectateur échange une récompense de points de chaîne en tapant « titre et artiste » (ou un lien YouTube) :
+le bot cherche la vidéo sur YouTube, l'ajoute à une file d'attente, et un **lecteur ajouté dans OBS** la joue.
+
+### Mise en place (administrateur du bot, une fois)
+1. Sur [Google Cloud Console](https://console.cloud.google.com/apis/credentials), créez un projet, activez
+   **YouTube Data API v3**, puis créez une **clé API** (restreignez-la à cette API).
+2. Sur Render → **Environment**, ajoutez `YOUTUBE_API_KEY` avec cette clé.
+
+Quota gratuit : 10 000 unités par jour, soit **environ 100 recherches par jour** pour toutes les chaînes (une recherche
+coûte 100 unités ; un lien YouTube direct ou une recherche déjà faite n'en coûte qu'une).
+
+### Pour chaque streamer
+1. Ouvrir `https://<votre-service>.onrender.com/music` avec le compte de la chaîne : cela active les points de
+   chaîne (autorisation `channel:read:redemptions`) et affiche le **lien privé du lecteur**. Les chaînes connectées
+   après l'ajout de cette fonctionnalité reçoivent ce lien dès `/connect`.
+2. Dans OBS : **Sources → + → Navigateur**, coller le lien, 1280×720, cocher **Contrôler l'audio via OBS**.
+   Ajouter `&overlay=0` au lien masque le bandeau « titre / demandé par ».
+3. Sur Twitch : créer la récompense **« Choisir la musique »** avec **Exiger une saisie de texte**. Laisser
+   *Ignorer la file d'attente des demandes* décoché : une demande refusée pourra être remboursée par un modérateur
+   (le bot ne garde pas le jeton du streamer et ne peut donc pas rembourser lui-même).
+
+Le lecteur n'avance que lorsqu'il est ouvert : rien n'est « joué » quand OBS est fermé.
+
+### Commandes
+
+| Commande | Qui | Effet |
+|---|---|---|
+| `!song` (`!musique`, `!np`) | tous | Musique en cours et son lien |
+| `!queue` (`!file`) | tous | Prochaines musiques |
+| `!wrongsong` (`!retirer`) | tous | Retire sa dernière demande en attente |
+| `!sr <titre artiste \| lien>` | modérateurs | Ajoute une musique sans points |
+| `!skip` (`!suivant`) | modérateurs | Passe la musique en cours |
+| `!volume [0-100]` | modérateurs | Volume du lecteur |
+| `!music [status \| on \| off]` | modérateurs | État, activer, désactiver |
+| `!music reward <titre>` | modérateurs | Titre de la récompense écoutée (défaut « Choisir la musique ») |
+| `!music duree 8m` · `max 25` · `parpersonne 1` | modérateurs | Durée max par titre, taille de file, demandes par personne |
+| `!music announce on\|off` · `clear` · `lien` | modérateurs | Annonce « ♪ Lecture », vider la file, où trouver le lien |
+| `!music newlink` | streamer | Régénère le lien du lecteur (l'ancien cesse de fonctionner) |
+
+Garde-fous : mots interdits de l'automod vérifiés dans la demande et dans le titre trouvé, vidéos intégrables
+uniquement, pas de live, pas de vidéo soumise à une limite d'âge ou bloquée dans `YOUTUBE_REGION`, pas de doublon.
+
+> ⚠️ **Droits d'auteur** : diffuser de la musique commerciale en live peut entraîner des signalements DMCA
+> (VOD et clips supprimés, avertissements). Privilégiez la musique libre de droits.
+
 ## Journalisation
 
 Toutes les actions sont tracées dans la console et dans `logs/bot.log` (fichier rotatif, ignoré par Git) :
@@ -138,7 +185,9 @@ Toutes les actions sont tracées dans la console et dans `logs/bot.log` (fichier
     ├── web.py                    # Pages web, connexion OAuth avec state anti-CSRF
     ├── cogs/
     │   ├── moderation.py         # Commandes manuelles, !leave
-    │   └── automod.py            # Détecteurs, escalade, configuration par chaîne, !automod
+    │   ├── automod.py            # Détecteurs, escalade, configuration par chaîne, !automod
+    │   └── music.py              # Demandes de musique : points de chaîne, file, lecteur OBS
+    ├── youtube.py                # Recherche YouTube Data API v3 et filtres
     └── utils/
         ├── checks.py             # Permissions et parsing des arguments
         └── logger.py             # Configuration du logging
@@ -147,7 +196,8 @@ Toutes les actions sont tracées dans la console et dans `logs/bot.log` (fichier
 Tables (identiques en SQLite et PostgreSQL) :
 - `tokens` : jeton du compte bot, chiffré ;
 - `channels` : chaînes connectées ;
-- `automod_settings` : configuration par chaîne (JSON).
+- `automod_settings` : configuration par chaîne (JSON) ;
+- `music_settings` / `music_queue` : réglages musique et file d'attente (effacée au fil de la lecture).
 
 ## Installation
 
@@ -288,6 +338,8 @@ bot.example.com {
 | `WEB_HOST` / `WEB_PORT` | non | Interface et port du serveur web. `PORT` (fourni par Render) est prioritaire ; l'interface passe alors à `0.0.0.0` |
 | `AUTOMOD_CONFIG_PATH` | non | Modèle de configuration automod (défaut `config/automod.json`) |
 | `BOT_PREFIX` | non | Préfixe des commandes (défaut `!`) |
+| `YOUTUBE_API_KEY` | non | Clé YouTube Data API v3. Vide = demandes de musique désactivées |
+| `YOUTUBE_REGION` | non | Pays pour écarter les vidéos bloquées (défaut `FR`) |
 | `LOG_LEVEL` / `LOG_DIR` | non | Niveau et dossier des logs (défaut `INFO`, `logs`) |
 
 > Les avertissements `If you require the StarletteAdapter...` et `No "conduit_id" was passed...` affichés au démarrage

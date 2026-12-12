@@ -15,7 +15,7 @@ import hmac
 import html
 import secrets
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 from twitchio import Scopes
@@ -30,9 +30,14 @@ logger = get_logger(__name__)
 
 # Le streamer accorde, en un seul clic :
 #  - channel:bot : le bot lit et écrit dans son chat avec son propre compte ;
-#  - channel:manage:moderators : utilisé UNE fois pour nommer le bot modérateur, puis le jeton est oublié.
+#  - channel:manage:moderators : utilisé UNE fois pour nommer le bot modérateur, puis le jeton est oublié ;
+#  - channel:read:redemptions : le bot est prévenu des récompenses de points de chaîne (demandes de musique).
 # Les sanctions passent ensuite par le jeton du bot, devenu modérateur de la chaîne.
-STREAMER_SCOPES = ("channel:bot", "channel:manage:moderators")
+STREAMER_SCOPES = ("channel:bot", "channel:manage:moderators", "channel:read:redemptions")
+
+# Page /music : le streamer récupère le lien de son lecteur OBS (et active les points de chaîne s'il s'était
+# connecté avant cette fonctionnalité).
+MUSIC_SCOPES = ("channel:read:redemptions",)
 
 BOT_SCOPES = (
     "user:read:chat",
@@ -45,7 +50,7 @@ BOT_SCOPES = (
 )
 
 STATE_TTL = 600  # secondes
-STATE_ROLES = ("channel", "bot")
+STATE_ROLES = ("channel", "bot", "music")
 STATE_COOKIE = "oauth_state"
 
 _PAGE = """<!DOCTYPE html>
@@ -74,6 +79,113 @@ _PAGE = """<!DOCTYPE html>
 """
 
 
+_PLAYER_PAGE = r"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin">
+<meta name="robots" content="noindex">
+<title>Lecteur musique</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font-family: system-ui, sans-serif; }
+  #player { position: absolute; inset: 0; width: 100%; height: 100%; }
+  body.idle #player { visibility: hidden; }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; padding: .6rem 1rem; color: #fff; font-size: 26px;
+         background: linear-gradient(transparent, rgba(0,0,0,.8)); text-shadow: 0 1px 3px #000; }
+  #bar small { display: block; font-size: .7em; opacity: .85; }
+  body.idle #bar, body.nobar #bar { display: none; }
+  #notice { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+            text-align: center; padding: 1rem; background: rgba(0,0,0,.75); color: #fff; font-size: 24px; }
+  #notice.show { display: flex; }
+  #notice.click { cursor: pointer; }
+</style>
+</head>
+<body class="idle">
+<div id="player"></div>
+<div id="bar"><span id="title"></span><small id="by"></small></div>
+<div id="notice"></div>
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+const KEY = params.get("key") || "";
+const BASE = location.pathname.replace(/\/$/, "");
+if (params.get("overlay") === "0") document.body.classList.add("nobar");
+let player = null, currentId = null, ending = false, timer = null, stopped = false;
+const notice = document.getElementById("notice");
+
+function showNotice(text, clickable) {
+  notice.textContent = text;
+  notice.className = text ? "show" + (clickable ? " click" : "") : "";
+}
+notice.addEventListener("click", () => { if (player) player.playVideo(); showNotice(""); });
+
+function schedule(delay) { clearTimeout(timer); if (!stopped) timer = setTimeout(poll, delay); }
+
+async function poll() {
+  try {
+    const r = await fetch(BASE + "/state?key=" + encodeURIComponent(KEY), { cache: "no-store" });
+    if (r.status === 403) { stopped = true; showNotice("Lien du lecteur invalide ou régénéré."); return; }
+    if (r.ok) apply(await r.json());
+  } catch (e) { /* réseau ou serveur en veille : on réessaie */ }
+  schedule(3000);
+}
+
+function apply(state) {
+  if (typeof state.volume === "number") player.setVolume(state.volume);
+  const c = state.current;
+  if (!c) {
+    if (currentId) { player.stopVideo(); currentId = null; }
+    document.body.classList.add("idle");
+    return;
+  }
+  document.body.classList.remove("idle");
+  if (c.id !== currentId) {
+    currentId = c.id; ending = false;
+    document.getElementById("title").textContent = "♪ " + c.title;
+    document.getElementById("by").textContent = "demandé par " + c.requested_by;
+    player.loadVideoById(c.video_id);
+    setTimeout(() => {  // lecture automatique bloquée (navigateur classique, pas OBS)
+      if (currentId === c.id && player.getPlayerState() !== YT.PlayerState.PLAYING) {
+        showNotice("Cliquez pour lancer la musique", true);
+      }
+    }, 4000);
+  }
+}
+
+async function ended(error) {
+  if (!currentId || ending) return;
+  ending = true;
+  const id = currentId;
+  try {
+    await fetch(BASE + "/ended?key=" + encodeURIComponent(KEY), {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ item: id, error: error }),
+    });
+  } catch (e) { /* le serveur passera la musique au prochain appel */ }
+  schedule(300);
+}
+
+window.onYouTubeIframeAPIReady = () => {
+  player = new YT.Player("player", {
+    width: "100%", height: "100%",
+    playerVars: { autoplay: 1, controls: 0, rel: 0, playsinline: 1, iv_load_policy: 3, disablekb: 1 },
+    events: {
+      onReady: () => poll(),
+      onStateChange: (e) => {
+        if (e.data === YT.PlayerState.PLAYING) showNotice("");
+        if (e.data === YT.PlayerState.ENDED) ended(null);
+      },
+      onError: (e) => ended(String(e.data)),
+    },
+  });
+};
+</script>
+<script src="https://www.youtube.com/iframe_api"></script>
+</body>
+</html>
+"""
+
+
 def render(title: str, body: str, status: int = 200) -> web.Response:
     return web.Response(
         text=_PAGE.format(title=html.escape(title), body=body),
@@ -94,6 +206,10 @@ class BotWebAdapter(AiohttpAdapter):
         self.router.add_route("GET", "/connect", self.connect_channel)
         self.router.add_route("GET", "/connect/bot", self.connect_bot)
         self.router.add_route("GET", "/privacy", self.privacy)
+        self.router.add_route("GET", "/music", self.connect_music)
+        self.router.add_route("GET", r"/player/{broadcaster_id:\d+}", self.player_page)
+        self.router.add_route("GET", r"/player/{broadcaster_id:\d+}/state", self.player_state)
+        self.router.add_route("POST", r"/player/{broadcaster_id:\d+}/ended", self.player_ended)
         self.router.add_route("GET", "/health", self.health)
         self.router.add_route("HEAD", "/health", self.health)
 
@@ -166,11 +282,14 @@ class BotWebAdapter(AiohttpAdapter):
             f"""
 <h1>Bot de modération Twitch</h1>
 <p>Ajoutez <strong>{bot_login}</strong> à votre chaîne en un clic : commandes de modération
-(<code>!timeout</code>, <code>!ban</code>, <code>!slow</code>…) et auto-modération des liens, mots interdits et spam.</p>
+(<code>!timeout</code>, <code>!ban</code>, <code>!slow</code>…), auto-modération des liens, mots interdits et spam,
+et demandes de musique avec les points de chaîne.</p>
 <p><a class="btn" href="/connect">Ajouter le bot à ma chaîne</a></p>
-<p><small>Twitch vous demandera deux autorisations : laisser le bot discuter dans votre chat
-(<code>channel:bot</code>) et le nommer modérateur (<code>channel:manage:moderators</code>, utilisée une seule fois).
+<p><small>Twitch vous demandera trois autorisations : laisser le bot discuter dans votre chat
+(<code>channel:bot</code>), le nommer modérateur (<code>channel:manage:moderators</code>, utilisée une seule fois)
+et voir les récompenses de points de chaîne échangées (<code>channel:read:redemptions</code>).
 Aucun jeton de votre compte n'est conservé.</small></p>
+<p>Bot déjà ajouté ? <a href="/music">Obtenir le lien du lecteur de musique pour OBS</a></p>
 <p>Lien à partager avec un streamer : <code>{invite}</code></p>
 <p><small>Pour retirer le bot : tapez <code>!leave</code> dans votre chat, ou révoquez l'application dans
 Paramètres Twitch → Connexions.</small></p>
@@ -183,6 +302,43 @@ Paramètres Twitch → Connexions.</small></p>
     async def connect_bot(self, request: web.Request) -> web.Response:
         return self._authorize(request, "bot", BOT_SCOPES)
 
+    async def connect_music(self, request: web.Request) -> web.Response:
+        return self._authorize(request, "music", MUSIC_SCOPES)
+
+    # ------------------------------------------------------------------ #
+    # Lecteur de musique pour OBS (protégé par la clé secrète de la chaîne)
+    # ------------------------------------------------------------------ #
+    async def _player(self, request: web.Request) -> tuple[Any, str]:
+        music = self.client.get_component("Music")
+        broadcaster_id = request.match_info["broadcaster_id"]
+        if music is None or not await music.authorize_player(broadcaster_id, request.query.get("key")):
+            raise web.HTTPForbidden(text="Lien du lecteur invalide.")
+        return music, broadcaster_id
+
+    async def player_page(self, request: web.Request) -> web.Response:
+        await self._player(request)
+        return web.Response(
+            text=_PLAYER_PAGE,
+            content_type="text/html",
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "strict-origin", "X-Robots-Tag": "noindex"},
+        )
+
+    async def player_state(self, request: web.Request) -> web.Response:
+        music, broadcaster_id = await self._player(request)
+        return web.json_response(await music.player_state(broadcaster_id), headers={"Cache-Control": "no-store"})
+
+    async def player_ended(self, request: web.Request) -> web.Response:
+        music, broadcaster_id = await self._player(request)
+        try:
+            data = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="JSON invalide.") from None
+        item_id = str(data.get("item") or "")[:32] if isinstance(data, dict) else ""
+        error = data.get("error") if isinstance(data, dict) else None
+        if item_id:
+            await music.player_ended(broadcaster_id, item_id, str(error)[:16] if error else None)
+        return web.json_response({"ok": True})
+
     async def health(self, request: web.Request) -> web.Response:
         """Point de contrôle pour l'hébergeur et le service de ping qui empêche la mise en veille."""
         return web.Response(text="ok")
@@ -193,7 +349,10 @@ Paramètres Twitch → Connexions.</small></p>
             """
 <h1>Confidentialité</h1>
 <p>Données conservées pour chaque chaîne connectée : son identifiant Twitch, son login, la date de connexion
-et sa configuration d'auto-modération.</p>
+et ses réglages (auto-modération, demandes de musique).</p>
+<p>Demandes de musique : la file d'attente conserve le titre YouTube demandé et le pseudo du spectateur,
+effacés dès que la musique est jouée, passée ou retirée. Le lecteur utilise le lecteur intégré de YouTube,
+soumis aux règles de confidentialité de Google.</p>
 <p>Aucun jeton d'accès des streamers n'est conservé : celui reçu à la connexion sert une seule fois à nommer le bot
 modérateur, puis il est oublié. Seul le jeton du compte du bot est stocké, chiffré.</p>
 <p>Les messages du chat sont analysés en mémoire pour l'auto-modération et ne sont pas enregistrés.
@@ -237,21 +396,49 @@ Connexions ; la chaîne est alors désactivée et sa configuration supprimée.</
 
         login = html.escape(payload.payload.user_login or "")
         bot_login = html.escape(self.client.bot_login or "le bot")
-        if role == "bot":
+        player = _player_help(result.player_url) if result.player_url else ""
+        if role == "music":
+            body = f"<h1>Lecteur de musique de {login}</h1>{player}"
+        elif role == "bot":
             body = f"<h1>Compte bot autorisé</h1><p>Le jeton de <strong>{login}</strong> est enregistré.</p>"
         elif result.moderator:
             body = (
                 f"<h1>C'est fait, {login} !</h1>"
                 f"<p><strong>{bot_login}</strong> est modérateur de votre chaîne et surveille déjà votre chat. "
                 "Il annoncera sa présence à chaque lancement de live.</p>"
-                "<p>Vous pouvez fermer cette page. Dans votre chat, <code>!automod</code> affiche sa configuration.</p>"
+                "<p>Dans votre chat, <code>!automod</code> affiche sa configuration.</p>"
+                f"{player}"
             )
         else:
             body = (
                 f"<h1>Presque fini, {login} !</h1>"
                 f"<p>Le bot a rejoint votre chat mais n'a pas pu être nommé modérateur automatiquement "
                 f"(par exemple s'il est VIP). Tapez <code>/mod {bot_login}</code> dans votre chat.</p>"
+                f"{player}"
             )
         response = render("Connexion réussie", body)
         response.del_cookie(STATE_COOKIE)
         return response
+
+
+def _player_help(url: str) -> str:
+    """Bloc « demandes de musique » : lien privé du lecteur et mise en place dans OBS et Twitch."""
+    link = html.escape(url)
+    return f"""
+<h2>🎵 Demandes de musique (optionnel)</h2>
+<p>Lien <strong>privé</strong> de votre lecteur, à ne pas partager ni montrer en live :</p>
+<p><input readonly value="{link}" onclick="this.select()" style="width:100%;font:inherit;padding:.4rem"></p>
+<ol>
+<li>Dans OBS : <em>Sources → + → Navigateur</em>, collez ce lien, taille 1280×720, et cochez
+<em>Contrôler l'audio via OBS</em>.</li>
+<li>Sur Twitch : <em>Tableau de bord → Points de chaîne → Récompenses personnalisées</em>, créez la récompense
+<strong>« Choisir la musique »</strong> et cochez <em>Exiger une saisie de texte</em>
+(invite : « Titre et artiste »). Laissez <em>Ignorer la file d'attente des demandes</em> décoché pour pouvoir
+rembourser une demande refusée.</li>
+<li>Dans le chat : <code>!music</code> (réglages), <code>!skip</code>, <code>!volume 40</code>, <code>!queue</code>,
+<code>!song</code>. Un autre titre de récompense ? <code>!music reward Mon titre</code>.</li>
+</ol>
+<p><small>Attention aux droits d'auteur : la musique commerciale diffusée en live peut entraîner des signalements
+DMCA (VOD et clips supprimés). Privilégiez la musique libre de droits.</small></p>
+<p><small>Lien perdu ? Revenez sur <code>/music</code>. Lien divulgué ? Tapez <code>!music newlink</code>.</small></p>
+"""

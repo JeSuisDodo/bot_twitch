@@ -20,7 +20,18 @@ logger = get_logger(__name__)
 COGS: tuple[str, ...] = (
     "src.cogs.moderation",
     "src.cogs.automod",
+    "src.cogs.music",
 )
+
+REDEMPTION_SUB = "channel.channel_points_custom_reward_redemption.add"
+
+
+class AllRewardsRedeemSubscription(eventsub.ChannelPointsRedeemAddSubscription):
+    """Toutes les récompenses de la chaîne : la condition omet ``reward_id`` au lieu de l'envoyer vide."""
+
+    @property
+    def condition(self) -> dict[str, str]:  # type: ignore[override]
+        return {"broadcaster_user_id": self.broadcaster_user_id}
 
 # Raisons de révocation qui signifient que le streamer a retiré l'accès au bot.
 REVOKED_REASONS = {"authorization_revoked", "user_removed"}
@@ -36,6 +47,7 @@ class AuthResult:
 
     error: str | None = None
     moderator: bool = True
+    player_url: str | None = None  # lien privé du lecteur de musique OBS
 
 
 def _env(name: str, default: str = "") -> str:
@@ -72,6 +84,8 @@ class Settings:
     web_host: str
     web_port: int
     automod_template_path: Path
+    youtube_api_key: str = ""
+    youtube_region: str = "FR"
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -108,6 +122,8 @@ class Settings:
             web_host=os.getenv("WEB_HOST", "").strip() or default_host,
             web_port=web_port,
             automod_template_path=Path(os.getenv("AUTOMOD_CONFIG_PATH", "config/automod.json")),
+            youtube_api_key=_env("YOUTUBE_API_KEY"),
+            youtube_region=(_env("YOUTUBE_REGION") or "FR")[:2].upper(),
         )
 
     @property
@@ -195,6 +211,9 @@ class ModBot(commands.AutoBot):
             await self.subscribe_all()
             return AuthResult()
 
+        if role == "music":
+            return await self._authorize_music(user_id, login, scopes)
+
         if "channel:bot" not in scopes:
             return AuthResult("L'autorisation « channel:bot » est nécessaire.")
         if user_id == self.settings.bot_id:
@@ -217,13 +236,29 @@ class ModBot(commands.AutoBot):
 
         log_action("join", source="web", actor=login, channel=login,
                    reason="bot modérateur" if moderator else "bot non modérateur")
+        player_url = await self._player_url(user_id) if "channel:read:redemptions" in scopes else None
         if moderator:
             await self.send_to(user_id, "Bonjour ! Le bot de modération est connecté et actif sur cette chaîne. "
                                         "Tapez !automod pour voir sa configuration.")
         else:
             await self.send_to(user_id, f"Bonjour ! Le bot de modération est connecté. "
                                         f"Tapez /mod {self.bot_login} pour lui permettre de sanctionner.")
-        return AuthResult(moderator=moderator)
+        return AuthResult(moderator=moderator, player_url=player_url)
+
+    async def _player_url(self, broadcaster_id: str) -> str | None:
+        music = self.get_component("Music")
+        return await music.player_url(broadcaster_id) if music is not None else None  # type: ignore[attr-defined]
+
+    async def _authorize_music(self, user_id: str, login: str, scopes: set[str]) -> AuthResult:
+        """Page /music : active les points de chaîne d'une chaîne déjà connectée et donne le lien du lecteur."""
+        if "channel:read:redemptions" not in scopes:
+            return AuthResult("L'autorisation « channel:read:redemptions » est nécessaire.")
+        channel = await self.db.get_channel(user_id)
+        if channel is None or not channel.active:
+            return AuthResult("Ajoutez d'abord le bot à votre chaîne avec la page /connect.")
+        await self._subscribe([user_id])  # (ré)abonne aux récompenses maintenant que le scope est accordé
+        logger.info("Lien du lecteur de musique consulté par %s.", login)
+        return AuthResult(player_url=await self._player_url(user_id))
 
     async def _make_bot_moderator(self, broadcaster_id: str, token: str, refresh: str) -> bool:
         """Nomme le bot modérateur avec le jeton du streamer, utilisé une seule fois puis oublié."""
@@ -248,6 +283,9 @@ class ModBot(commands.AutoBot):
         return [
             eventsub.ChatMessageSubscription(broadcaster_user_id=broadcaster_id, user_id=self.settings.bot_id),
             eventsub.StreamOnlineSubscription(broadcaster_user_id=broadcaster_id),
+            # Points de chaîne (demandes de musique) : facultatif, refusé si le streamer n'a pas accordé
+            # channel:read:redemptions (connexion antérieure à cette fonctionnalité) -> page /music.
+            AllRewardsRedeemSubscription(broadcaster_user_id=broadcaster_id),
         ]
 
     async def _subscribe(self, broadcaster_ids: list[str]) -> set[str]:
@@ -259,6 +297,10 @@ class ModBot(commands.AutoBot):
         for error in result.errors:
             broadcaster_id = error.subscription.condition.get("broadcaster_user_id", "?")
             if getattr(error.error, "status", None) == 409:  # déjà abonné : la conduit persiste
+                continue
+            if error.subscription.type == REDEMPTION_SUB:
+                logger.info("Points de chaîne non autorisés pour %s (le streamer peut les activer via /music).",
+                            broadcaster_id)
                 continue
             failed.add(broadcaster_id)
             logger.error("Abonnement au chat de %s impossible : %s", broadcaster_id, error.error)
@@ -288,6 +330,9 @@ class ModBot(commands.AutoBot):
         automod = self.get_component("AutoMod")
         if automod is not None:
             automod.forget_channel(broadcaster_id)  # type: ignore[attr-defined]
+        music = self.get_component("Music")
+        if music is not None:
+            music.forget_channel(broadcaster_id)  # type: ignore[attr-defined]
         log_action("leave", source="system", actor="bot", target=broadcaster_id, reason=reason)
 
     async def send_to(self, broadcaster_id: str, text: str) -> None:
