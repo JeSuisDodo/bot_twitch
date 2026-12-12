@@ -9,6 +9,9 @@ S'appuie sur l'adaptateur aiohttp de twitchio, auquel on ajoute :
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import html
 import secrets
 import time
@@ -42,7 +45,7 @@ BOT_SCOPES = (
 )
 
 STATE_TTL = 600  # secondes
-STATE_MAX = 1000
+STATE_ROLES = ("channel", "bot")
 STATE_COOKIE = "oauth_state"
 
 _PAGE = """<!DOCTYPE html>
@@ -86,7 +89,7 @@ class BotWebAdapter(AiohttpAdapter):
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)  # type: ignore[arg-type]
-        self._states: dict[str, tuple[str, float]] = {}
+        self._used_states: dict[str, float] = {}  # anti-rejeu, au mieux (mémoire de l'instance)
         self.router.add_route("GET", "/", self.home)
         self.router.add_route("GET", "/connect", self.connect_channel)
         self.router.add_route("GET", "/connect/bot", self.connect_bot)
@@ -97,24 +100,41 @@ class BotWebAdapter(AiohttpAdapter):
     # ------------------------------------------------------------------ #
     # Gestion du state anti-CSRF
     # ------------------------------------------------------------------ #
+    # Le state est SIGNÉ (HMAC) plutôt que gardé en mémoire : il reste valide si Render redémarre ou
+    # redéploie le service entre le départ vers Twitch et le retour. Format : rôle.expiration.nonce.signature
+    def _state_key(self) -> bytes:
+        settings = self.client.settings
+        material = f"oauth-state\0{settings.encryption_key}\0{settings.client_secret}".encode()
+        return hashlib.sha256(material).digest()
+
+    def _sign(self, payload: str) -> str:
+        digest = hmac.new(self._state_key(), payload.encode(), hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
     def _new_state(self, role: str) -> str:
-        now = time.monotonic()
-        self._states = {s: v for s, v in self._states.items() if v[1] > now}
-        if len(self._states) >= STATE_MAX:
-            oldest = min(self._states, key=lambda s: self._states[s][1])
-            del self._states[oldest]
-        state = secrets.token_urlsafe(32)
-        self._states[state] = (role, now + STATE_TTL)
-        return state
+        payload = f"{role}.{int(time.time()) + STATE_TTL}.{secrets.token_urlsafe(16)}"
+        return f"{payload}.{self._sign(payload)}"
 
     def _consume_state(self, state: str | None, cookie: str | None) -> str | None:
-        """Retourne le rôle associé si le state est valide, connu, non expiré et lié au navigateur."""
+        """Retourne le rôle si le state est authentique, non expiré, non rejoué et lié au navigateur (cookie)."""
         if not state or not cookie or not secrets.compare_digest(state, cookie):
             return None
-        entry = self._states.pop(state, None)
-        if entry is None or entry[1] < time.monotonic():
+        payload, _, signature = state.rpartition(".")
+        if not payload or not hmac.compare_digest(signature, self._sign(payload)):
             return None
-        return entry[0]
+        try:
+            role, expires_raw, _nonce = payload.split(".", 2)
+            expires = int(expires_raw)
+        except ValueError:
+            return None
+        now = time.time()
+        if role not in STATE_ROLES or expires < now:
+            return None
+        self._used_states = {s: e for s, e in self._used_states.items() if e > now}
+        if state in self._used_states:
+            return None
+        self._used_states[state] = expires
+        return role
 
     def _authorize(self, request: web.Request, role: str, scopes: tuple[str, ...]) -> web.Response:
         state = self._new_state(role)
