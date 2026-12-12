@@ -19,8 +19,14 @@ env/
 
 # --- Secrets & configuration locale ---
 .env
-.tio.tokens.json
 config/automod.json
+.tio.tokens.json
+
+# --- Base de données SQLite ---
+data/
+*.db
+*.db-wal
+*.db-shm
 
 # --- Logs ---
 logs/

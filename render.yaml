@@ -1,0 +1,31 @@
+# Blueprint Render : https://render.com/docs/blueprint-spec
+# Déploiement : Render → New → Blueprint → choisir ce dépôt GitHub.
+services:
+  - type: web
+    name: bot-twitch
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.5"
+      # Secrets : Render les demande à la création du Blueprint (sync: false = non versionnés).
+      - key: TWITCH_CLIENT_ID
+        sync: false
+      - key: TWITCH_CLIENT_SECRET
+        sync: false
+      - key: TWITCH_BOT_ID
+        sync: false
+      - key: TOKEN_ENCRYPTION_KEY
+        sync: false
+      # Chaîne de connexion Neon (postgresql://...). Obligatoire sur Render : le disque est effacé à chaque redémarrage.
+      - key: DATABASE_URL
+        sync: false
+      - key: BOT_PREFIX
+        value: "!"
+      - key: LOG_LEVEL
+        value: INFO

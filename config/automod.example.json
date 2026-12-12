@@ -3,6 +3,9 @@
   "exempt_vips": false,
   "exempt_users": [],
 
+  "announce_on_live": true,
+  "live_message": "Le bot de modération est actif. Bon live à tous !",
+
   "links": {
     "enabled": true,
     "allowed_domains": [

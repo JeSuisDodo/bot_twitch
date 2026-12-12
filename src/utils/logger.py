@@ -55,6 +55,7 @@ def log_action(
     *,
     source: str,
     actor: str,
+    channel: str | None = None,
     target: str | None = None,
     rule: str | None = None,
     duration: int | None = None,
@@ -68,6 +69,7 @@ def log_action(
     fields = {
         "action": action,
         "source": source,
+        "channel": channel,
         "actor": actor,
         "target": target,
         "rule": rule,

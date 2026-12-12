@@ -79,6 +79,10 @@ class AutoModConfig:
     exempt_vips: bool = False
     exempt_users: set[str] = field(default_factory=set)
 
+    # Annonce au lancement du live
+    announce_on_live: bool = True
+    live_message: str = "Le bot de modération est actif. Bon live à tous !"
+
     # Liens
     links_enabled: bool = True
     allowed_domains: set[str] = field(default_factory=set)
@@ -143,6 +147,8 @@ class AutoModConfig:
             enabled=data.get("enabled", True),
             exempt_vips=data.get("exempt_vips", False),
             exempt_users={u.lower().lstrip("@") for u in data.get("exempt_users", [])},
+            announce_on_live=data.get("announce_on_live", default.announce_on_live),
+            live_message=str(data.get("live_message", default.live_message))[:500],
             links_enabled=links.get("enabled", True),
             allowed_domains={_clean_domain(d) for d in links.get("allowed_domains", [])},
             allow_twitch_clips=links.get("allow_twitch_clips", True),
@@ -175,23 +181,23 @@ class AutoModConfig:
                 raise ValueError(f"Gravité inconnue : {severity}")
         return config
 
-    @classmethod
-    def load(cls, path: Path) -> AutoModConfig:
-        """Charge la configuration ; à défaut, utilise ``automod.example.json`` puis les valeurs par défaut."""
-        candidates = [path, path.with_name("automod.example.json")]
-        for candidate in candidates:
-            if candidate.is_file():
-                with candidate.open(encoding="utf-8") as fh:
-                    config = cls.from_dict(json.load(fh))
-                if candidate != path:
-                    logger.warning("%s introuvable, utilisation de %s.", path, candidate)
-                logger.info(
-                    "Configuration automod chargée depuis %s (%d mots interdits, %d domaines autorisés).",
-                    candidate, len(config.banned_words), len(config.allowed_domains),
-                )
-                return config
-        logger.warning("Aucune configuration automod trouvée, valeurs par défaut utilisées.")
-        return cls()
+def load_template(path: Path) -> dict[str, Any]:
+    """Configuration par défaut appliquée aux nouvelles chaînes.
+
+    Lit ``path`` ; à défaut ``automod.example.json`` dans le même dossier ; à défaut ``{}`` (valeurs du code).
+    """
+    for candidate in (path, path.with_name("automod.example.json")):
+        if candidate.is_file():
+            with candidate.open(encoding="utf-8") as fh:
+                data = json.load(fh)
+            AutoModConfig.from_dict(data)  # validation
+            if candidate != path:
+                logger.warning("%s introuvable, modèle %s utilisé.", path, candidate)
+            logger.info("Modèle de configuration automod chargé depuis %s.", candidate)
+            return data
+    logger.warning("Aucun modèle de configuration automod trouvé, valeurs par défaut du code utilisées.")
+    return {}
+
 
 
 # ====================================================================== #
@@ -389,125 +395,174 @@ class OffenseTracker:
 # ====================================================================== #
 # Composant twitchio
 # ====================================================================== #
+def _key(broadcaster_id: str, user_id: str) -> str:
+    return f"{broadcaster_id}:{user_id}"
+
+
 class AutoMod(commands.Component):
-    """Écoute le chat et applique automatiquement les règles d'auto-modération."""
+    """Écoute le chat de toutes les chaînes et applique leurs règles d'auto-modération."""
 
     PRUNE_EVERY = 500  # messages
+    NOTICE_COOLDOWN = 3600  # s entre deux rappels « le bot doit être modérateur »
 
     def __init__(self, bot: ModBot) -> None:
         self.bot = bot
-        self.config_path = bot.settings.automod_config_path
-        self.config = AutoModConfig.load(self.config_path)
+        self.template = load_template(bot.settings.automod_template_path)
+        self._raw: dict[str, dict[str, Any]] = {}
+        self._configs: dict[str, AutoModConfig] = {}
         self.spam = SpamTracker()
         self.offenses = OffenseTracker()
         self.permits: dict[str, float] = {}
+        self._notices: dict[str, float] = {}
         self._message_count = 0
+
+    # ------------------------------------------------------------------ #
+    # Configuration par chaîne
+    # ------------------------------------------------------------------ #
+    async def get_config(self, broadcaster_id: str) -> AutoModConfig:
+        if broadcaster_id not in self._configs:
+            raw = await self.bot.db.get_automod_config(broadcaster_id)
+            if raw is None:
+                raw = json.loads(json.dumps(self.template))  # copie profonde du modèle
+            try:
+                config = AutoModConfig.from_dict(raw)
+            except (ValueError, KeyError, TypeError) as exc:
+                logger.error("Configuration automod invalide pour %s (%s), modèle utilisé.", broadcaster_id, exc)
+                raw = json.loads(json.dumps(self.template))
+                config = AutoModConfig.from_dict(raw)
+            self._raw[broadcaster_id] = raw
+            self._configs[broadcaster_id] = config
+        return self._configs[broadcaster_id]
+
+    async def _update_config(self, broadcaster_id: str, mutate: Any) -> AutoModConfig:
+        """Applique ``mutate(raw)`` sur une copie, valide, enregistre puis active la nouvelle configuration."""
+        await self.get_config(broadcaster_id)
+        raw = json.loads(json.dumps(self._raw[broadcaster_id]))
+        mutate(raw)
+        try:
+            config = AutoModConfig.from_dict(raw)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ArgumentParseError(f"configuration refusée : {exc}") from exc
+        await self.bot.db.save_automod_config(broadcaster_id, raw)
+        self._raw[broadcaster_id] = raw
+        self._configs[broadcaster_id] = config
+        return config
+
+    def forget_channel(self, broadcaster_id: str) -> None:
+        """Oublie l'état en mémoire d'une chaîne (appelé quand le bot la quitte)."""
+        self._raw.pop(broadcaster_id, None)
+        self._configs.pop(broadcaster_id, None)
+        prefix = f"{broadcaster_id}:"
+        self.permits = {k: v for k, v in self.permits.items() if not k.startswith(prefix)}
 
     # ------------------------------------------------------------------ #
     # Écouteur
     # ------------------------------------------------------------------ #
     @commands.Component.listener()
     async def event_message(self, message: twitchio.ChatMessage) -> None:
-        if not self.config.enabled or message.source_broadcaster is not None:
-            return
-        if str(message.broadcaster.id) != self.bot.settings.owner_id:
-            return
+        if message.source_broadcaster is not None:
+            return  # message relayé d'une autre chaîne (Shared Chat)
 
+        broadcaster_id = str(message.broadcaster.id)
         chatter = message.chatter
-        if self._is_exempt(chatter):
+        config = await self.get_config(broadcaster_id)
+        if not config.enabled or self._is_exempt(chatter, broadcaster_id, config):
             return
 
-        text = message.text or ""
-        # Les commandes ne sont pas exemptées : seuls mods/broadcaster peuvent les exécuter.
-        violation = self._evaluate(str(chatter.id), text)
+        violation = self._evaluate(broadcaster_id, str(chatter.id), message.text or "", config)
         self._maybe_prune()
         if violation:
-            await self._sanction(message, violation)
+            await self._sanction(message, violation, config)
 
-    def _is_exempt(self, chatter: twitchio.Chatter) -> bool:
-        settings = self.bot.settings
-        if is_protected_target(chatter, owner_id=settings.owner_id, bot_id=settings.bot_id):
+    def _is_exempt(self, chatter: twitchio.Chatter, broadcaster_id: str, config: AutoModConfig) -> bool:
+        if is_protected_target(chatter, owner_id=broadcaster_id, bot_id=self.bot.settings.bot_id):
             return True
         if is_privileged(chatter):
             return True
-        if self.config.exempt_vips and is_vip(chatter):
+        if config.exempt_vips and is_vip(chatter):
             return True
-        return (chatter.name or "").lower() in self.config.exempt_users
+        return (chatter.name or "").lower() in config.exempt_users
 
-    def _evaluate(self, user_id: str, text: str) -> Violation | None:
-        cfg = self.config
+    def _evaluate(self, broadcaster_id: str, user_id: str, text: str, cfg: AutoModConfig) -> Violation | None:
+        key = _key(broadcaster_id, user_id)
         if cfg.words_enabled and (v := check_banned_words(text, cfg)):
             return v
-        if cfg.links_enabled and not self._has_permit(user_id) and (v := check_links(text, cfg)):
+        if cfg.links_enabled and not self._has_permit(key) and (v := check_links(text, cfg)):
             return v
         if cfg.spam_enabled:
-            if v := self.spam.check(user_id, text, cfg):
+            if v := self.spam.check(key, text, cfg):
                 return v
             if v := check_caps_and_repeats(text, cfg):
                 return v
         return None
 
-    def _has_permit(self, user_id: str) -> bool:
-        expires = self.permits.get(user_id)
+    def _has_permit(self, key: str) -> bool:
+        expires = self.permits.get(key)
         if expires is None:
             return False
         if time.monotonic() > expires:
-            del self.permits[user_id]
+            del self.permits[key]
             return False
         return True
 
     def _maybe_prune(self) -> None:
         self._message_count += 1
-        if self._message_count % self.PRUNE_EVERY == 0:
-            cfg = self.config
-            self.spam.prune(max(cfg.duplicate_window, cfg.rate_limit_window))
-            self.offenses.prune(cfg.offense_ttl)
-            now = time.monotonic()
-            self.permits = {u: t for u, t in self.permits.items() if t > now}
+        if self._message_count % self.PRUNE_EVERY:
+            return
+        windows = [max(c.duplicate_window, c.rate_limit_window) for c in self._configs.values()] or [10.0]
+        ttls = [c.offense_ttl for c in self._configs.values()] or [3600.0]
+        self.spam.prune(max(windows))
+        self.offenses.prune(max(ttls))
+        now = time.monotonic()
+        self.permits = {k: t for k, t in self.permits.items() if t > now}
 
     # ------------------------------------------------------------------ #
     # Sanctions
     # ------------------------------------------------------------------ #
-    async def _sanction(self, message: twitchio.ChatMessage, violation: Violation) -> None:
+    async def _sanction(self, message: twitchio.ChatMessage, violation: Violation, config: AutoModConfig) -> None:
+        channel = message.broadcaster
+        broadcaster_id = str(channel.id)
         chatter = message.chatter
         user_id = str(chatter.id)
+        key = _key(broadcaster_id, user_id)
         login = chatter.name or user_id
-        step = self.offenses.record(user_id, violation.severity, self.config)
-        reason = f"[AutoMod] {violation.rule} : {violation.detail}"
-        channel = self.bot.channel
+        step = self.offenses.record(key, violation.severity, config)
+        reason = f"[AutoMod] {violation.rule} : {violation.detail}"[:500]
         moderator = self.bot.bot_id
+        log = {"source": "automod", "actor": "automod", "channel": channel.name or broadcaster_id,
+               "target": login, "rule": violation.rule, "duration": step.duration}
 
-        # Un message de spam ne doit pas recompter immédiatement après la sanction.
         if violation.rule.startswith("spam"):
-            self.spam.reset(user_id)
+            self.spam.reset(key)  # évite de recompter immédiatement les mêmes messages
 
         try:
-            if self.config.delete_message or step.action == "delete":
+            if config.delete_message or step.action == "delete":
                 await channel.delete_chat_messages(moderator=moderator, message_id=message.id)
-
             if step.action == "warn":
-                await self._send(violation.message.format(user=chatter.display_name or login))
-                if self.config.use_twitch_warn:
-                    await channel.warn_user(moderator=moderator, user_id=user_id, reason=reason[:500])
+                await self.bot.send_to(broadcaster_id, violation.message.format(user=chatter.display_name or login))
+                if config.use_twitch_warn:
+                    await channel.warn_user(moderator=moderator, user_id=user_id, reason=reason)
             elif step.action == "timeout":
-                await channel.timeout_user(moderator=moderator, user=user_id,
-                                           duration=step.duration, reason=reason[:500])
+                await channel.timeout_user(moderator=moderator, user=user_id, duration=step.duration, reason=reason)
             elif step.action == "ban":
-                await channel.ban_user(moderator=moderator, user=user_id, reason=reason[:500])
+                await channel.ban_user(moderator=moderator, user=user_id, reason=reason)
         except twitchio.HTTPException as exc:
-            log_action(step.action, source="automod", actor="automod", target=login,
-                       rule=violation.rule, duration=step.duration, reason=f"{reason} | erreur: {exc}",
-                       success=False)
+            log_action(step.action, reason=f"{reason} | erreur: {exc}", success=False, **log)
+            if getattr(exc, "status", None) == 403:
+                await self._notify_not_moderator(broadcaster_id)
             return
 
-        log_action(step.action, source="automod", actor="automod", target=login,
-                   rule=violation.rule, duration=step.duration, reason=reason)
+        log_action(step.action, reason=reason, **log)
 
-    async def _send(self, text: str) -> None:
-        try:
-            await self.bot.channel.send_message(text, sender=self.bot.bot_id)
-        except twitchio.HTTPException as exc:
-            logger.warning("Impossible d'envoyer un message dans le chat : %s", exc)
+    async def _notify_not_moderator(self, broadcaster_id: str) -> None:
+        now = time.monotonic()
+        if now - self._notices.get(broadcaster_id, -self.NOTICE_COOLDOWN) < self.NOTICE_COOLDOWN:
+            return
+        self._notices[broadcaster_id] = now
+        await self.bot.send_to(
+            broadcaster_id,
+            f"Je ne peux pas modérer : tapez /mod {self.bot.bot_login} pour me donner les droits.",
+        )
 
     # ------------------------------------------------------------------ #
     # Commandes de gestion (modérateurs uniquement)
@@ -516,6 +571,13 @@ class AutoMod(commands.Component):
     def moderators_only(self, ctx: commands.Context) -> bool:
         return is_privileged(ctx.chatter)
 
+    async def _fetch_user(self, raw: str | None) -> twitchio.User:
+        login = parse_login(raw)
+        users = await self.bot.fetch_users(logins=[login])
+        if not users:
+            raise ArgumentParseError(f"utilisateur « {login} » introuvable.")
+        return users[0]
+
     @commands.command(
         name="permit",
         aliases=["autoriser"],
@@ -523,59 +585,128 @@ class AutoMod(commands.Component):
     )
     async def permit(self, ctx: commands.Context, target: str | None = None, seconds: str | None = None) -> None:
         """Autorise temporairement un utilisateur à poster des liens."""
-        login = parse_login(target)
-        duration = self.config.permit_duration
+        broadcaster_id = str(ctx.broadcaster.id)
+        config = await self.get_config(broadcaster_id)
+        duration = config.permit_duration
         if seconds is not None:
-            parsed = parse_duration(seconds)
-            if not parsed:
+            duration = parse_duration(seconds) or 0
+            if not duration:
                 raise ArgumentParseError(f"durée invalide : « {seconds} ».")
-            duration = parsed
-        users = await self.bot.fetch_users(logins=[login])
-        if not users:
-            raise ArgumentParseError(f"utilisateur « {login} » introuvable.")
-        self.permits[str(users[0].id)] = time.monotonic() + duration
-        log_action("permit", source="manual", actor=ctx.chatter.name, target=login, duration=duration)
-        await ctx.reply(f"{users[0].display_name} peut poster un lien pendant {duration}s.")
+        user = await self._fetch_user(target)
+        self.permits[_key(broadcaster_id, str(user.id))] = time.monotonic() + duration
+        log_action("permit", source="manual", actor=ctx.chatter.name, channel=ctx.broadcaster.name,
+                   target=user.name, duration=duration)
+        await ctx.reply(f"{user.display_name} peut poster un lien pendant {duration}s.")
 
     @commands.command(
         name="automod",
-        extras={"usage": "!automod [status | on | off | reload | reset <utilisateur>]"},
+        extras={
+            "usage": "!automod [status | on | off | links|words|spam|announce on|off | allow|disallow <domaine> | "
+                     "addword <expression> [low|medium|high] | delword <expression> | reset <utilisateur> | default]"
+        },
     )
-    async def automod(self, ctx: commands.Context, action: str = "status", target: str | None = None) -> None:
-        """Gère l'auto-modération à chaud."""
+    async def automod(self, ctx: commands.Context, action: str = "status", *, rest: str = "") -> None:
+        """Consulte ou modifie l'auto-modération de la chaîne courante."""
+        broadcaster_id = str(ctx.broadcaster.id)
         action = action.lower()
-        actor = ctx.chatter.name
+        rest = rest.strip()
+        log = {"source": "manual", "actor": ctx.chatter.name, "channel": ctx.broadcaster.name}
+
         if action == "status":
-            cfg = self.config
-            state = "activée" if cfg.enabled else "désactivée"
+            cfg = await self.get_config(broadcaster_id)
             rules = ", ".join(
                 name for name, on in (("liens", cfg.links_enabled), ("mots", cfg.words_enabled),
                                       ("spam", cfg.spam_enabled)) if on
             ) or "aucune"
-            await ctx.reply(f"auto-modération {state} — règles actives : {rules}.")
+            await ctx.reply(
+                f"auto-modération {'activée' if cfg.enabled else 'désactivée'} — règles : {rules} — "
+                f"{len(cfg.banned_words)} mot(s) interdit(s), {len(cfg.allowed_domains)} domaine(s) autorisé(s)."
+            )
+
         elif action in {"on", "off"}:
-            self.config.enabled = action == "on"
-            log_action(f"automod_{action}", source="manual", actor=actor)
-            await ctx.reply(f"auto-modération {'activée' if self.config.enabled else 'désactivée'}.")
-        elif action == "reload":
-            try:
-                new_config = AutoModConfig.load(self.config_path)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                logger.error("Rechargement de la configuration automod impossible : %s", exc)
-                await ctx.reply(f"configuration invalide, ancienne configuration conservée ({exc}).")
-                return
-            self.config = new_config
-            log_action("automod_reload", source="manual", actor=actor)
-            await ctx.reply("configuration d'auto-modération rechargée.")
+            await self._update_config(broadcaster_id, lambda raw: raw.__setitem__("enabled", action == "on"))
+            log_action(f"automod_{action}", **log)
+            await ctx.reply(f"auto-modération {'activée' if action == 'on' else 'désactivée'}.")
+
+        elif action in {"links", "words", "spam", "announce"}:
+            if rest.lower() not in {"on", "off"}:
+                raise ArgumentParseError(f"précisez on ou off : !automod {action} on|off")
+            enabled = rest.lower() == "on"
+            if action == "announce":
+                await self._update_config(broadcaster_id, lambda raw: raw.__setitem__("announce_on_live", enabled))
+            else:
+                section = {"links": "links", "words": "banned_words", "spam": "spam"}[action]
+                await self._update_config(
+                    broadcaster_id, lambda raw: raw.setdefault(section, {}).__setitem__("enabled", enabled)
+                )
+            log_action(f"automod_{action}_{rest.lower()}", **log)
+            await ctx.reply(f"règle « {action} » {'activée' if enabled else 'désactivée'}.")
+
+        elif action in {"allow", "disallow"}:
+            domain = _clean_domain(rest)
+            if not domain or "." not in domain or " " in domain:
+                raise ArgumentParseError("domaine invalide (exemple : !automod allow youtube.com).")
+
+            def mutate(raw: dict[str, Any]) -> None:
+                domains = raw.setdefault("links", {}).setdefault("allowed_domains", [])
+                cleaned = [d for d in domains if _clean_domain(d) != domain]
+                raw["links"]["allowed_domains"] = cleaned + ([domain] if action == "allow" else [])
+
+            await self._update_config(broadcaster_id, mutate)
+            log_action(f"automod_{action}", reason=domain, **log)
+            await ctx.reply(f"domaine {domain} {'autorisé' if action == 'allow' else 'retiré de la liste blanche'}.")
+
+        elif action == "addword":
+            words = rest.split()
+            severity = "medium"
+            if words and words[-1].lower() in SEVERITIES:
+                severity = words.pop().lower()
+            pattern = " ".join(words)
+            if not normalize(pattern):
+                raise ArgumentParseError("expression manquante.")
+
+            def mutate(raw: dict[str, Any]) -> None:
+                entries = raw.setdefault("banned_words", {}).setdefault("words", [])
+                entries[:] = [e for e in entries if normalize(e if isinstance(e, str) else e["pattern"])
+                              != normalize(pattern)]
+                entries.append({"pattern": pattern, "severity": severity})
+
+            await self._update_config(broadcaster_id, mutate)
+            log_action("automod_addword", reason=f"gravité {severity}", **log)  # le mot n'est pas journalisé
+            await ctx.reply(f"expression ajoutée (gravité {severity}).")
+
+        elif action == "delword":
+            target = normalize(rest)
+            if not target:
+                raise ArgumentParseError("expression manquante.")
+            removed = False
+
+            def mutate(raw: dict[str, Any]) -> None:
+                nonlocal removed
+                entries = raw.setdefault("banned_words", {}).setdefault("words", [])
+                kept = [e for e in entries if normalize(e if isinstance(e, str) else e["pattern"]) != target]
+                removed = len(kept) != len(entries)
+                entries[:] = kept
+
+            await self._update_config(broadcaster_id, mutate)
+            log_action("automod_delword", **log)
+            await ctx.reply("expression retirée." if removed else "expression introuvable dans la liste.")
+
         elif action == "reset":
-            login = parse_login(target)
-            users = await self.bot.fetch_users(logins=[login])
-            if not users:
-                raise ArgumentParseError(f"utilisateur « {login} » introuvable.")
-            self.offenses.reset(str(users[0].id))
-            self.spam.reset(str(users[0].id))
-            log_action("automod_reset", source="manual", actor=actor, target=login)
-            await ctx.reply(f"compteur d'infractions de {users[0].display_name} remis à zéro.")
+            user = await self._fetch_user(rest)
+            key = _key(broadcaster_id, str(user.id))
+            self.offenses.reset(key)
+            self.spam.reset(key)
+            log_action("automod_reset", target=user.name, **log)
+            await ctx.reply(f"compteur d'infractions de {user.display_name} remis à zéro.")
+
+        elif action == "default":
+            await self.bot.db.delete_automod_config(broadcaster_id)
+            self.forget_channel(broadcaster_id)
+            await self.get_config(broadcaster_id)
+            log_action("automod_default", **log)
+            await ctx.reply("configuration réinitialisée avec les valeurs par défaut.")
+
         else:
             raise ArgumentParseError("action inconnue.")
 
