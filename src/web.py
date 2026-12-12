@@ -99,6 +99,14 @@ _PLAYER_PAGE = r"""<!DOCTYPE html>
   body.audio #bar { display: block; left: 1rem; right: auto; bottom: 1rem; max-width: calc(100% - 2rem);
                     padding: .7rem 1.2rem; border-radius: .8rem; background: rgba(0,0,0,.7); }
   body.audio.idle #bar { display: none; }
+  /* Mode compact (&mode=compact) : petite vidéo (minimum autorisé par YouTube) et titre à côté. */
+  body.compact #player { left: 1rem; bottom: 1rem; top: auto; width: 356px; height: 200px;
+                         border-radius: .8rem 0 0 .8rem; }
+  body.compact #bar { display: flex; flex-direction: column; justify-content: center; left: calc(1rem + 356px);
+                      right: auto; bottom: 1rem; height: 200px; box-sizing: border-box; width: min(32rem, calc(100% - 356px - 2rem));
+                      padding: 0 1.4rem; border-radius: 0 .8rem .8rem 0; background: rgba(0,0,0,.75); }
+  body.compact #title { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  body.compact.idle #bar { display: none; }
   #notice { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
             text-align: center; padding: 1rem; background: rgba(0,0,0,.75); color: #fff; font-size: 24px; }
   #notice.show { display: flex; }
@@ -116,6 +124,7 @@ const KEY = params.get("key") || "";
 const BASE = location.pathname.replace(/\/$/, "");
 if (params.get("overlay") === "0") document.body.classList.add("nobar");
 if (["audio", "titre", "title"].includes(params.get("mode"))) document.body.classList.add("audio");
+if (params.get("mode") === "compact") document.body.classList.add("compact");
 let player = null, currentId = null, ending = false, timer = null, stopped = false;
 const notice = document.getElementById("notice");
 
@@ -437,7 +446,8 @@ def _player_help(url: str) -> str:
 <ol>
 <li>Dans OBS : <em>Sources → + → Navigateur</em>, collez ce lien, taille 1280×720, et cochez
 <em>Contrôler l'audio via OBS</em>. Pour n'afficher que le titre (sans la vidéo), ajoutez
-<code>&amp;mode=audio</code> à la fin du lien.</li>
+<code>&amp;mode=audio</code> à la fin du lien ; pour une petite vidéo avec le titre à côté,
+<code>&amp;mode=compact</code>.</li>
 <li>Sur Twitch : <em>Tableau de bord → Points de chaîne → Récompenses personnalisées</em>, créez la récompense
 <strong>« Choisir la musique »</strong> et cochez <em>Exiger une saisie de texte</em>
 (invite : « Titre et artiste »). Laissez <em>Ignorer la file d'attente des demandes</em> décoché pour pouvoir

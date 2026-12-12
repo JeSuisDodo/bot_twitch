@@ -135,6 +135,8 @@ coûte 100 unités ; un lien YouTube direct ou une recherche déjà faite n'en c
    Options à ajouter à la fin du lien :
    - `&mode=audio` : **titre seul**, la vidéo est invisible (seuls le son et le bandeau « titre / demandé par »
      restent). ⚠️ Masquer le lecteur est contraire aux conditions de l'API YouTube : Google pourrait désactiver la clé ;
+   - `&mode=compact` : petite vidéo (356×200, le minimum autorisé par YouTube) en bas à gauche, avec le titre et
+     « demandé par » à côté ;
    - `&overlay=0` : vidéo seule, sans bandeau.
 3. Sur Twitch : créer la récompense **« Choisir la musique »** avec **Exiger une saisie de texte**. Laisser
    *Ignorer la file d'attente des demandes* décoché : une demande refusée pourra être remboursée par un modérateur
