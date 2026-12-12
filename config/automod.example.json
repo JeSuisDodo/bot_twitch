@@ -1,0 +1,64 @@
+{
+  "enabled": true,
+  "exempt_vips": false,
+  "exempt_users": [],
+
+  "links": {
+    "enabled": true,
+    "allowed_domains": [
+      "twitch.tv",
+      "youtube.com",
+      "youtu.be",
+      "twitter.com",
+      "x.com",
+      "instagram.com"
+    ],
+    "allow_twitch_clips": true,
+    "permit_duration": 60,
+    "severity": "low",
+    "warning_message": "@{user}, les liens ne sont pas autorisés ici (demande un !permit à un modo)."
+  },
+
+  "banned_words": {
+    "enabled": true,
+    "match_obfuscated": true,
+    "words": [
+      {"pattern": "motinterdit", "severity": "low"},
+      {"pattern": "insulte grave", "severity": "medium"},
+      {"pattern": "terme haineux", "severity": "high"}
+    ],
+    "warning_message": "@{user}, ce vocabulaire n'est pas autorisé ici."
+  },
+
+  "spam": {
+    "enabled": true,
+    "duplicate_count": 3,
+    "duplicate_window": 10,
+    "similarity_threshold": 0.85,
+    "rate_limit_count": 5,
+    "rate_limit_window": 5,
+    "caps_min_length": 12,
+    "caps_max_ratio": 0.7,
+    "repeated_chars_max": 10,
+    "severity": "low",
+    "warning_message": "@{user}, merci de ne pas spammer le chat."
+  },
+
+  "escalation": {
+    "offense_ttl": 3600,
+    "delete_message": true,
+    "use_twitch_warn": false,
+    "steps": [
+      {"action": "warn"},
+      {"action": "timeout", "duration": 60},
+      {"action": "timeout", "duration": 600},
+      {"action": "timeout", "duration": 3600},
+      {"action": "ban"}
+    ],
+    "severity_min_step": {
+      "low": 0,
+      "medium": 2,
+      "high": 4
+    }
+  }
+}

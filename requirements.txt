@@ -1,0 +1,2 @@
+twitchio==3.3.2
+python-dotenv==1.2.1
