@@ -44,7 +44,9 @@ def main() -> int:
         print(Fernet.generate_key().decode())
         return 0
 
-    load_dotenv()
+    # .env.local (écrit par « neon init ») est prioritaire sur .env ; aucun ne remplace l'environnement réel.
+    load_dotenv(".env.local")
+    load_dotenv(".env")
     setup_logging(os.getenv("LOG_LEVEL", "INFO"), os.getenv("LOG_DIR", "logs"))
     logger = get_logger("main")
 

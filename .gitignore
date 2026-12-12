@@ -37,3 +37,8 @@ logs/
 .idea/
 .DS_Store
 Thumbs.db
+
+# --- Outils locaux (CLI Neon, etc.) ---
+tools/
+.neon
+.env.local

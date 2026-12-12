@@ -225,6 +225,10 @@ service gratuit qui ne reçoit aucune visite pendant 15 minutes, et un bot endor
 2. Dans **Connect**, copiez la chaîne de connexion (`postgresql://...neon.tech/neondb?sslmode=require...`).
    Elle servira de `DATABASE_URL`. Les tables sont créées automatiquement au premier démarrage du bot.
 
+   En local, `neon init --project-id <id> --org-id <org> --no-config` (CLI Neon) relie le dépôt au projet et écrit
+   `DATABASE_URL` dans `.env.local`, que le bot lit automatiquement avant `.env`. `.env.local` et `.neon` sont
+   ignorés par Git.
+
 ### Étape 2 : déployer sur Render
 
 1. Poussez le projet sur GitHub (dépôt public ou privé).
