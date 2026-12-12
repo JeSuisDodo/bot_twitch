@@ -94,6 +94,11 @@ _PLAYER_PAGE = r"""<!DOCTYPE html>
          background: linear-gradient(transparent, rgba(0,0,0,.8)); text-shadow: 0 1px 3px #000; }
   #bar small { display: block; font-size: .7em; opacity: .85; }
   body.idle #bar, body.nobar #bar { display: none; }
+  /* Mode titre seul (&mode=audio) : la vidéo est invisible, seul le bandeau titre s'affiche. */
+  body.audio #player { opacity: 0; pointer-events: none; }
+  body.audio #bar { display: block; left: 1rem; right: auto; bottom: 1rem; max-width: calc(100% - 2rem);
+                    padding: .7rem 1.2rem; border-radius: .8rem; background: rgba(0,0,0,.7); }
+  body.audio.idle #bar { display: none; }
   #notice { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
             text-align: center; padding: 1rem; background: rgba(0,0,0,.75); color: #fff; font-size: 24px; }
   #notice.show { display: flex; }
@@ -110,6 +115,7 @@ const params = new URLSearchParams(location.search);
 const KEY = params.get("key") || "";
 const BASE = location.pathname.replace(/\/$/, "");
 if (params.get("overlay") === "0") document.body.classList.add("nobar");
+if (["audio", "titre", "title"].includes(params.get("mode"))) document.body.classList.add("audio");
 let player = null, currentId = null, ending = false, timer = null, stopped = false;
 const notice = document.getElementById("notice");
 
@@ -430,7 +436,8 @@ def _player_help(url: str) -> str:
 <p><input readonly value="{link}" onclick="this.select()" style="width:100%;font:inherit;padding:.4rem"></p>
 <ol>
 <li>Dans OBS : <em>Sources → + → Navigateur</em>, collez ce lien, taille 1280×720, et cochez
-<em>Contrôler l'audio via OBS</em>.</li>
+<em>Contrôler l'audio via OBS</em>. Pour n'afficher que le titre (sans la vidéo), ajoutez
+<code>&amp;mode=audio</code> à la fin du lien.</li>
 <li>Sur Twitch : <em>Tableau de bord → Points de chaîne → Récompenses personnalisées</em>, créez la récompense
 <strong>« Choisir la musique »</strong> et cochez <em>Exiger une saisie de texte</em>
 (invite : « Titre et artiste »). Laissez <em>Ignorer la file d'attente des demandes</em> décoché pour pouvoir

@@ -132,7 +132,10 @@ coûte 100 unités ; un lien YouTube direct ou une recherche déjà faite n'en c
    chaîne (autorisation `channel:read:redemptions`) et affiche le **lien privé du lecteur**. Les chaînes connectées
    après l'ajout de cette fonctionnalité reçoivent ce lien dès `/connect`.
 2. Dans OBS : **Sources → + → Navigateur**, coller le lien, 1280×720, cocher **Contrôler l'audio via OBS**.
-   Ajouter `&overlay=0` au lien masque le bandeau « titre / demandé par ».
+   Options à ajouter à la fin du lien :
+   - `&mode=audio` : **titre seul**, la vidéo est invisible (seuls le son et le bandeau « titre / demandé par »
+     restent). ⚠️ Masquer le lecteur est contraire aux conditions de l'API YouTube : Google pourrait désactiver la clé ;
+   - `&overlay=0` : vidéo seule, sans bandeau.
 3. Sur Twitch : créer la récompense **« Choisir la musique »** avec **Exiger une saisie de texte**. Laisser
    *Ignorer la file d'attente des demandes* décoché : une demande refusée pourra être remboursée par un modérateur
    (le bot ne garde pas le jeton du streamer et ne peut donc pas rembourser lui-même).
