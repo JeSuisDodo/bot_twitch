@@ -38,6 +38,20 @@ class AuthResult:
     moderator: bool = True
 
 
+def _env(name: str, default: str = "") -> str:
+    """Lit une variable d'environnement en corrigeant les erreurs de copier-coller courantes.
+
+    Retire les espaces, un préfixe ``NOM=`` collé par erreur et les guillemets qui entourent la valeur
+    (ex. ligne copiée telle quelle depuis un fichier .env).
+    """
+    value = os.getenv(name, default).strip()
+    if value.upper().startswith(f"{name}="):
+        value = value[len(name) + 1:].strip()
+    while len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1].strip()
+    return value
+
+
 def _env_bool(name: str, default: bool) -> bool:
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
@@ -62,12 +76,12 @@ class Settings:
     @classmethod
     def from_env(cls) -> Settings:
         required = ("TWITCH_CLIENT_ID", "TWITCH_CLIENT_SECRET", "TWITCH_BOT_ID", "TOKEN_ENCRYPTION_KEY")
-        missing = [name for name in required if not os.getenv(name, "").strip()]
+        missing = [name for name in required if not _env(name)]
         if missing:
             raise ConfigError(f"Variables d'environnement manquantes : {', '.join(missing)}")
 
-        bot_id = os.environ["TWITCH_BOT_ID"].strip()
-        owner_id = os.getenv("TWITCH_OWNER_ID", "").strip() or None
+        bot_id = _env("TWITCH_BOT_ID")
+        owner_id = _env("TWITCH_OWNER_ID") or None
         for name, value in (("TWITCH_BOT_ID", bot_id), ("TWITCH_OWNER_ID", owner_id)):
             if value is not None and not value.isdigit():
                 raise ConfigError(f"{name} doit être un identifiant numérique Twitch.")
@@ -78,18 +92,18 @@ class Settings:
             web_port = int(os.getenv("PORT") or os.getenv("WEB_PORT") or "4343")
         except ValueError as exc:
             raise ConfigError("PORT / WEB_PORT doit être un nombre.") from exc
-        public_url = os.getenv("PUBLIC_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+        public_url = _env("PUBLIC_URL") or _env("RENDER_EXTERNAL_URL")
         default_host = "0.0.0.0" if on_paas else "localhost"
 
         return cls(
-            client_id=os.environ["TWITCH_CLIENT_ID"].strip(),
-            client_secret=os.environ["TWITCH_CLIENT_SECRET"].strip(),
+            client_id=_env("TWITCH_CLIENT_ID"),
+            client_secret=_env("TWITCH_CLIENT_SECRET"),
             bot_id=bot_id,
             owner_id=owner_id,
             prefix=os.getenv("BOT_PREFIX", "!").strip() or "!",
             database_path=Path(os.getenv("DATABASE_PATH", "data/bot.db")),
-            database_url=os.getenv("DATABASE_URL", "").strip() or None,
-            encryption_key=os.environ["TOKEN_ENCRYPTION_KEY"].strip(),
+            database_url=_env("DATABASE_URL") or None,
+            encryption_key=_env("TOKEN_ENCRYPTION_KEY"),
             public_url=public_url.rstrip("/") or None,
             web_host=os.getenv("WEB_HOST", "").strip() or default_host,
             web_port=web_port,
@@ -185,6 +199,13 @@ class ModBot(commands.AutoBot):
             return AuthResult("L'autorisation « channel:bot » est nécessaire.")
         if user_id == self.settings.bot_id:
             return AuthResult("Connectez-vous avec le compte de la chaîne, pas avec celui du bot.")
+
+        if not self.has_bot_token:
+            logger.warning("Connexion de %s refusée : le compte bot n'est pas encore autorisé (/connect/bot).", login)
+            return AuthResult(
+                "Le bot n'est pas encore prêt : son administrateur doit d'abord autoriser le compte du bot "
+                "(page /connect/bot). Réessayez ensuite."
+            )
 
         await self.db.upsert_channel(user_id, login, active=True)
         if not await self.subscribe_channel(user_id):

@@ -198,7 +198,12 @@ class PostgresBackend(Backend):
 def make_backend(database_url: str | None, sqlite_path: str | Path) -> Backend:
     if database_url:
         if not database_url.startswith(("postgres://", "postgresql://")):
-            raise ValueError("DATABASE_URL doit commencer par postgres:// ou postgresql://")
+            start = database_url.split(":", 1)[0].split("=", 1)[0]
+            hint = f" (elle commence par « {start} »)" if re.fullmatch(r"[A-Za-z_]{1,20}", start) else ""
+            raise ValueError(
+                f"DATABASE_URL doit commencer par postgresql://{hint}. "
+                "Collez uniquement l'adresse, sans le nom de la variable ni guillemets."
+            )
         return PostgresBackend(database_url)
     return SQLiteBackend(Path(sqlite_path))
 
