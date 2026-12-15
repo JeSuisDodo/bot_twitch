@@ -289,6 +289,15 @@ class Music(commands.Component):
             return
         login = payload.user.name or str(payload.user.id)
         channel = payload.broadcaster.name or broadcaster_id
+        if not config.enabled:
+            log_action("music_refused", source="points", actor=login, channel=channel,
+                       reason="musique désactivée", success=False)
+            await self.bot.send_to(
+                broadcaster_id,
+                f"@{login} la musique est désactivée pour le moment, ta demande n'a pas été prise en compte. "
+                f"Un modérateur va te rembourser tes points.",
+            )
+            return
         message = await self._handle_request(
             broadcaster_id, channel, login, str(payload.user.id), payload.user_input or "", source="points"
         )
@@ -441,6 +450,32 @@ class Music(commands.Component):
         config = await self._update_config(broadcaster_id, volume=int(value.rstrip("%")))
         await ctx.reply(f"volume du lecteur réglé à {config.volume}%.")
 
+    async def _set_enabled(self, ctx: commands.Context, enabled: bool) -> None:
+        broadcaster_id = str(ctx.broadcaster.id)
+        await self._update_config(broadcaster_id, enabled=enabled)
+        log_action(f"music_{'on' if enabled else 'off'}", source="manual", actor=ctx.chatter.name,
+                   channel=ctx.broadcaster.name)
+        if enabled:
+            await ctx.send("♪ Les demandes de musique sont activées : utilisez vos points de chaîne pour choisir "
+                           "la prochaine musique !")
+        else:
+            waiting = sum(i.status == "queued" for i in await self._queue(broadcaster_id))
+            rest = f" Les {waiting} titre(s) déjà dans la file seront quand même joués." if waiting else ""
+            await ctx.send("♪ Les demandes de musique sont désactivées : n'utilisez pas vos points pour la "
+                           "musique pour le moment." + rest)
+
+    @commands.command(name="activer", aliases=["musicon"], extras={"usage": "!activer"})
+    @commands.guard(lambda ctx: is_privileged(ctx.chatter))
+    async def activer(self, ctx: commands.Context) -> None:
+        """Autorise les demandes de musique par points de chaîne (modérateurs)."""
+        await self._set_enabled(ctx, True)
+
+    @commands.command(name="desactiver", aliases=["désactiver", "musicoff"], extras={"usage": "!desactiver"})
+    @commands.guard(lambda ctx: is_privileged(ctx.chatter))
+    async def desactiver(self, ctx: commands.Context) -> None:
+        """Refuse les demandes de musique par points de chaîne (modérateurs)."""
+        await self._set_enabled(ctx, False)
+
     @commands.command(
         name="music",
         aliases=["musiques"],
@@ -467,9 +502,7 @@ class Music(commands.Component):
             )
 
         elif action in {"on", "off"}:
-            await self._update_config(broadcaster_id, enabled=action == "on")
-            log_action(f"music_{action}", **log)
-            await ctx.reply(f"demandes de musique {'activées' if action == 'on' else 'désactivées'}.")
+            await self._set_enabled(ctx, action == "on")
 
         elif action in {"reward", "recompense", "récompense"}:
             if not rest:

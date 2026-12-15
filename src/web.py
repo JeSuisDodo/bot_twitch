@@ -452,7 +452,7 @@ def _player_help(url: str) -> str:
 <strong>« Choisir la musique »</strong> et cochez <em>Exiger une saisie de texte</em>
 (invite : « Titre et artiste »). Laissez <em>Ignorer la file d'attente des demandes</em> décoché pour pouvoir
 rembourser une demande refusée.</li>
-<li>Dans le chat : <code>!music</code> (réglages), <code>!skip</code>, <code>!volume 40</code>, <code>!queue</code>,
+<li>Dans le chat : <code>!activer</code> / <code>!desactiver</code>, <code>!music</code> (réglages), <code>!skip</code>, <code>!volume 40</code>, <code>!queue</code>,
 <code>!song</code>. Un autre titre de récompense ? <code>!music reward Mon titre</code>.</li>
 </ol>
 <p><small>Attention aux droits d'auteur : la musique commerciale diffusée en live peut entraîner des signalements

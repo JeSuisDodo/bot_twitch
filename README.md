@@ -154,6 +154,7 @@ Le lecteur n'avance que lorsqu'il est ouvert : rien n'est « joué » quand OBS 
 | `!sr <titre artiste \| lien>` | modérateurs | Ajoute une musique sans points |
 | `!skip` (`!suivant`) | modérateurs | Passe la musique en cours |
 | `!volume [0-100]` | modérateurs | Volume du lecteur |
+| `!activer` · `!desactiver` | modérateurs | Autorise ou refuse les demandes par points. Désactivée, chaque demande reçoit un message `@pseudo` (remboursement manuel par un modérateur) ; la file en cours continue de jouer |
 | `!music [status \| on \| off]` | modérateurs | État, activer, désactiver |
 | `!music reward <titre>` | modérateurs | Titre de la récompense écoutée (défaut « Choisir la musique ») |
 | `!music duree 8m` · `max 25` · `parpersonne 1` | modérateurs | Durée max par titre, taille de file, demandes par personne |
